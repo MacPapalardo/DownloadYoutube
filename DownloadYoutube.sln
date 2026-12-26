@@ -5,6 +5,8 @@ VisualStudioVersion = 17.9.34902.65
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DownloadYoutube", "DownloadYoutube.csproj", "{4FF1B689-D339-455C-B5F3-6D72814710BD}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LocalShortsDownloader.UI", "..\LocalShortsDownloader.UI\LocalShortsDownloader.UI.csproj", "{60FECD29-8542-4474-A24A-FEB981434F9E}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -15,6 +17,10 @@ Global
 		{4FF1B689-D339-455C-B5F3-6D72814710BD}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{4FF1B689-D339-455C-B5F3-6D72814710BD}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{4FF1B689-D339-455C-B5F3-6D72814710BD}.Release|Any CPU.Build.0 = Release|Any CPU
+		{60FECD29-8542-4474-A24A-FEB981434F9E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{60FECD29-8542-4474-A24A-FEB981434F9E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{60FECD29-8542-4474-A24A-FEB981434F9E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{60FECD29-8542-4474-A24A-FEB981434F9E}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

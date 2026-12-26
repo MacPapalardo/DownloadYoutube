@@ -6,12 +6,10 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
-using System.Security.Policy;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using static System.Net.Mime.MediaTypeNames;
 
 namespace LocalShortsDownloader
 {
@@ -431,7 +429,7 @@ namespace LocalShortsDownloader
                 foreach (string file in files)
                 {
                     string ext = Path.GetExtension(file).ToLowerInvariant();
-                    if (ext == ".part" || ext == ".ytdl" || ext == ".temp" || Regex.IsMatch(file, @".f\d+.(mp4|webm|m4a)$"))
+                    if (ext == ".part" || ext == ".ytdl" || ext == ".temp" || Regex.IsMatch(file, @"\.f\d+\.(mp4|webm|m4a)$", RegexOptions.IgnoreCase))
                     {
                         File.Delete(file);
                         Console.WriteLine($"  [Очистка]: Удален поврежденный/временный файл {Path.GetFileName(file)}");
@@ -450,16 +448,19 @@ namespace LocalShortsDownloader
                 string[] files = Directory.GetFiles(directory, $"*[{videoId}]*");
                 foreach (string file in files)
                 {
-                    if (file.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
-                        return false;
-                    FileInfo info = new FileInfo(file);
-                    if (info.Exists && info.Length > 50 * 1024)
-                        return true;
+                    string ext = Path.GetExtension(file).ToLowerInvariant();
+                    if (ext == ".mp4" || ext == ".mkv" || ext == ".webm")
+                    {
+                        FileInfo info = new FileInfo(file);
+                        if (info.Exists && info.Length > 50 * 1024)
+                            return true;
+                    }
                 }
             }
             catch { }
             return false;
         }
+
         static int RunProcess(string fileName, string arguments)
         {
             ProcessStartInfo startInfo = new ProcessStartInfo
