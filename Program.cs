@@ -3,9 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
-using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -13,15 +13,127 @@ using System.Threading.Tasks;
 
 namespace LocalShortsDownloader
 {
+    public enum AuthMode { Browser, CookiesFile, None }
+    public enum DownloadFormatMode { VideoAndAudio, AudioOnlyMp3, AudioOnlyM4a, VideoOnly }
+    public enum FileNameTemplateMode { ChannelAndId, VideoIdOnly, DateTime, ChannelAndTitle, TitleOnly }
+
+    public class ConsoleAppSettings
+    {
+        public AuthMode AuthType { get; set; } = AuthMode.Browser;
+        public string BrowserName { get; set; } = "firefox";
+        public string DownloadDirectory { get; set; }
+        public DownloadFormatMode FormatMode { get; set; } = DownloadFormatMode.VideoAndAudio;
+        public FileNameTemplateMode FileNameMode { get; set; } = FileNameTemplateMode.ChannelAndId;
+
+        public bool UseStrategy1 { get; set; } = true;
+        public bool UseStrategy2 { get; set; } = true;
+        public bool UseStrategy3 { get; set; } = true;
+        public bool UseStrategy4 { get; set; } = true;
+
+        public bool AutoSessionReset { get; set; } = true;
+
+        public ConsoleAppSettings()
+        {
+            DownloadDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        }
+
+        public static ConsoleAppSettings Load(string baseDir)
+        {
+            var s = new ConsoleAppSettings();
+            string settingsPath = Path.Combine(baseDir, "settings.txt");
+            string cookiesPath = Path.Combine(baseDir, "cookies.txt");
+            bool hasCookies = File.Exists(cookiesPath) && new FileInfo(cookiesPath).Length > 0;
+
+            if (!File.Exists(settingsPath))
+            {
+                if (hasCookies) s.AuthType = AuthMode.CookiesFile;
+                s.Save(baseDir);
+                return s;
+            }
+
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rawLine in File.ReadAllLines(settingsPath, Encoding.UTF8))
+            {
+                string line = rawLine.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith("#")) continue;
+                int eq = line.IndexOf('=');
+                if (eq > 0)
+                    map[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+            }
+
+            if (map.TryGetValue("browser", out string bVal))
+            {
+                if (bVal.Equals("none", StringComparison.OrdinalIgnoreCase)) s.AuthType = AuthMode.None;
+                else { s.BrowserName = bVal; s.AuthType = AuthMode.Browser; }
+            }
+
+            if (map.TryGetValue("auth_mode", out string aVal) && Enum.TryParse(aVal, true, out AuthMode pAuth))
+                s.AuthType = pAuth;
+            else if (hasCookies && !map.ContainsKey("auth_mode"))
+                s.AuthType = AuthMode.CookiesFile;
+
+            if (map.TryGetValue("download_dir", out string dVal) && !string.IsNullOrWhiteSpace(dVal))
+                s.DownloadDirectory = dVal;
+
+            if (map.TryGetValue("format", out string fVal) && Enum.TryParse(fVal, true, out DownloadFormatMode pFmt))
+                s.FormatMode = pFmt;
+
+            if (map.TryGetValue("filename_mode", out string fnVal) && Enum.TryParse(fnVal, true, out FileNameTemplateMode pFn))
+                s.FileNameMode = pFn;
+
+            if (map.TryGetValue("strategies", out string stVal))
+            {
+                var parts = stVal.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).ToHashSet();
+                s.UseStrategy1 = parts.Contains("1");
+                s.UseStrategy2 = parts.Contains("2");
+                s.UseStrategy3 = parts.Contains("3");
+                s.UseStrategy4 = parts.Contains("4");
+                if (!s.UseStrategy1 && !s.UseStrategy2 && !s.UseStrategy3 && !s.UseStrategy4) s.UseStrategy1 = true;
+            }
+
+            if (map.TryGetValue("auto_reset", out string rVal) && bool.TryParse(rVal, out bool bReset))
+                s.AutoSessionReset = bReset;
+
+            return s;
+        }
+
+        public void Save(string baseDir)
+        {
+            string settingsPath = Path.Combine(baseDir, "settings.txt");
+            var strats = new List<string>();
+            if (UseStrategy1) strats.Add("1");
+            if (UseStrategy2) strats.Add("2");
+            if (UseStrategy3) strats.Add("3");
+            if (UseStrategy4) strats.Add("4");
+            if (strats.Count == 0) strats.Add("1");
+
+            string browserLine = AuthType == AuthMode.None ? "none" : (string.IsNullOrWhiteSpace(BrowserName) ? "firefox" : BrowserName.Trim());
+
+            var sb = new StringBuilder();
+            sb.AppendLine("# Конфигурация LocalShortsDownloader");
+            sb.AppendLine("# auth_mode: Browser | CookiesFile | None");
+            sb.AppendLine($"auth_mode={AuthType}");
+            sb.AppendLine($"browser={browserLine}");
+            sb.AppendLine($"download_dir={DownloadDirectory}");
+            sb.AppendLine("# format: VideoAndAudio | AudioOnlyMp3 | AudioOnlyM4a | VideoOnly");
+            sb.AppendLine($"format={FormatMode}");
+            sb.AppendLine("# filename_mode: ChannelAndId | VideoIdOnly | DateTime | ChannelAndTitle | TitleOnly");
+            sb.AppendLine($"filename_mode={FileNameMode}");
+            sb.AppendLine($"strategies={string.Join(",", strats)}");
+            sb.AppendLine($"auto_reset={AutoSessionReset}");
+
+            File.WriteAllText(settingsPath, sb.ToString(), Encoding.UTF8);
+        }
+    }
+
     class Program
     {
-        private static readonly Regex ShortsRegex = new Regex(
-            @"https?://(www\.|m\.)?youtube\.com/shorts/([a-zA-Z0-9_-]+)",
+        private static readonly Regex YoutubeRegex = new Regex(
+            @"https?://(?:www\.|m\.)?(?:youtube\.com/(?:shorts/|watch\?(?:[^&\s]+&)*v=)|youtu\.be/)([a-zA-Z0-9_-]{11})",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private static readonly object ConsoleLock = new object();
 
-        // Сборка полных ссылок на официальные релизы GitHub
         private static readonly string YtDlpDownloadUrl = string.Join("/",
             "https:/", "github.com", "yt-dlp", "yt-dlp", "releases", "latest", "download", "yt-dlp.exe");
 
@@ -34,20 +146,15 @@ namespace LocalShortsDownloader
         static void Main(string[] args)
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
-
             Console.OutputEncoding = Encoding.UTF8;
             Console.InputEncoding = Encoding.UTF8;
-            Console.Title = "Автономный загрузчик YouTube Shorts";
+            Console.Title = "Автономный загрузчик YouTube (Shorts & Video)";
 
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             string ytdlpPath = Path.Combine(baseDir, "yt-dlp.exe");
 
-            bool isRestarted = args.Length >= 2 && args[0] == "--retry";
-
-            if (!isRestarted)
-            {
-                EnsureAndUpdateDependenciesAsync(baseDir).GetAwaiter().GetResult();
-            }
+            ConsoleAppSettings settings = ConsoleAppSettings.Load(baseDir);
+            EnsureAndUpdateDependenciesAsync(baseDir).GetAwaiter().GetResult();
 
             if (!File.Exists(ytdlpPath))
             {
@@ -56,294 +163,95 @@ namespace LocalShortsDownloader
                 return;
             }
 
-            string authArg = ResolveAuthArgument(baseDir);
-
-            if (isRestarted)
-            {
-                Console.ForegroundColor = ConsoleColor.Magenta;
-                Console.WriteLine("[Перезапуск]: Приложение запущено в чистом процессе для повторной попытки...");
-                Console.ResetColor();
-
-                string retryUrl = args[1];
-                ProcessUrl(retryUrl, ytdlpPath, authArg, allowSelfRestart: false);
-            }
+            PrintCurrentConfig(settings);
 
             while (true)
             {
                 Console.WriteLine("=======================================================");
-                Console.WriteLine(" Вставьте ссылку на YouTube Shorts (или 'exit' для выхода):");
+                Console.WriteLine(" Вставьте ссылку на YouTube (или 'reset' / 'exit'):");
                 Console.Write("> ");
 
                 string input = Console.ReadLine();
-
                 if (string.IsNullOrWhiteSpace(input)) continue;
-                if (input.Trim().Equals("exit", StringComparison.OrdinalIgnoreCase)) break;
 
-                authArg = ResolveAuthArgument(baseDir);
-                ProcessUrl(input.Trim(), ytdlpPath, authArg, allowSelfRestart: true);
+                string cmd = input.Trim();
+                if (cmd.Equals("exit", StringComparison.OrdinalIgnoreCase)) break;
+
+                if (cmd.Equals("reset", StringComparison.OrdinalIgnoreCase))
+                {
+                    PerformSoftSessionReset(ytdlpPath);
+                    continue;
+                }
+
+                settings = ConsoleAppSettings.Load(baseDir);
+                ProcessUrl(cmd, baseDir, ytdlpPath, settings);
                 Console.WriteLine();
             }
         }
 
-        static async Task EnsureAndUpdateDependenciesAsync(string baseDir)
+        static void PrintCurrentConfig(ConsoleAppSettings s)
         {
-            Console.ForegroundColor = ConsoleColor.Cyan;
-            Console.WriteLine("[Проверка зависимостей]: Проверка и обновление компонентов...");
-            Console.ResetColor();
-
-            using (HttpClient client = new HttpClient())
-            {
-                client.DefaultRequestHeaders.UserAgent.ParseAdd("LocalShortsDownloader/1.0");
-                client.Timeout = TimeSpan.FromMinutes(10);
-
-                // 1. yt-dlp.exe
-                string ytdlpPath = Path.Combine(baseDir, "yt-dlp.exe");
-                if (!File.Exists(ytdlpPath))
-                {
-                    Console.WriteLine("  [yt-dlp]: Файл не найден. Скачивание с GitHub...");
-                    await DownloadFileAsync(client, YtDlpDownloadUrl, ytdlpPath);
-                }
-                else
-                {
-                    Console.WriteLine("  [yt-dlp]: Проверка обновлений...");
-                    RunProcess(ytdlpPath, "-U");
-                }
-
-                // 2. deno.exe
-                string denoPath = Path.Combine(baseDir, "deno.exe");
-                if (!File.Exists(denoPath))
-                {
-                    Console.WriteLine("  [deno]: Файл не найден. Скачивание и распаковка с GitHub...");
-                    await DownloadAndExtractZipAsync(client, DenoDownloadUrl, baseDir, new string[] { "deno.exe" });
-                }
-                else
-                {
-                    Console.WriteLine("  [deno]: Проверка обновлений...");
-                    RunProcess(denoPath, "upgrade");
-                }
-
-                // 3. ffmpeg.exe и ffprobe.exe
-                string ffmpegPath = Path.Combine(baseDir, "ffmpeg.exe");
-                string ffprobePath = Path.Combine(baseDir, "ffprobe.exe");
-                string versionMarkerPath = Path.Combine(baseDir, "ffmpeg.version");
-
-                string remoteSignature = await GetRemoteFileSignatureAsync(client, FfmpegDownloadUrl);
-                string localSignature = File.Exists(versionMarkerPath) ? File.ReadAllText(versionMarkerPath).Trim() : string.Empty;
-
-                bool needFfmpeg = !File.Exists(ffmpegPath) || !File.Exists(ffprobePath) ||
-                                  (!string.IsNullOrEmpty(remoteSignature) && remoteSignature != localSignature);
-
-                if (needFfmpeg)
-                {
-                    Console.WriteLine("  [ffmpeg/ffprobe]: Загрузка актуальной сборки (~100-190 МБ, подождите)...");
-                    bool ok = await DownloadAndExtractZipAsync(client, FfmpegDownloadUrl, baseDir, new string[] { "ffmpeg.exe", "ffprobe.exe" });
-                    if (ok && !string.IsNullOrEmpty(remoteSignature))
-                    {
-                        File.WriteAllText(versionMarkerPath, remoteSignature);
-                    }
-                }
-                else
-                {
-                    Console.WriteLine("  [ffmpeg/ffprobe]: Установлена актуальная версия.");
-                }
-            }
-
-            Console.WriteLine();
-        }
-
-        static async Task<string> GetRemoteFileSignatureAsync(HttpClient client, string url)
-        {
-            try
-            {
-                using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Head, url))
-                using (HttpResponseMessage response = await client.SendAsync(request))
-                {
-                    if (!response.IsSuccessStatusCode) return string.Empty;
-
-                    string etag = response.Headers.ETag != null ? response.Headers.ETag.Tag : "";
-                    string lastMod = response.Content.Headers.LastModified.HasValue
-                        ? response.Content.Headers.LastModified.Value.ToUnixTimeSeconds().ToString()
-                        : "";
-                    long length = response.Content.Headers.ContentLength ?? 0;
-
-                    return $"{etag}_{lastMod}_{length}";
-                }
-            }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-
-        static async Task<bool> DownloadFileAsync(HttpClient client, string url, string destinationPath)
-        {
-            string tempFile = destinationPath + ".tmp";
-            try
-            {
-                using (HttpResponseMessage response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
-                {
-                    response.EnsureSuccessStatusCode();
-                    long? totalBytes = response.Content.Headers.ContentLength;
-
-                    using (Stream contentStream = await response.Content.ReadAsStreamAsync())
-                    using (FileStream fileStream = new FileStream(tempFile, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
-                    {
-                        byte[] buffer = new byte[81920];
-                        long totalRead = 0;
-                        int bytesRead;
-                        int lastPercent = -1;
-
-                        while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
-                        {
-                            await fileStream.WriteAsync(buffer, 0, bytesRead);
-                            totalRead += bytesRead;
-
-                            if (totalBytes.HasValue && totalBytes.Value > 0)
-                            {
-                                int percent = (int)((totalRead * 100L) / totalBytes.Value);
-                                if (percent != lastPercent && percent % 10 == 0)
-                                {
-                                    Console.Write($"\r    Загружено: {percent}% ({totalRead / 1024 / 1024} МБ)   ");
-                                    lastPercent = percent;
-                                }
-                            }
-                        }
-                        Console.WriteLine();
-                    }
-                }
-
-                if (File.Exists(destinationPath)) File.Delete(destinationPath);
-                File.Move(tempFile, destinationPath);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                if (File.Exists(tempFile)) File.Delete(tempFile);
-                PrintWarning($"Ошибка загрузки ({url}): {ex.Message}");
-                return false;
-            }
-        }
-
-        static async Task<bool> DownloadAndExtractZipAsync(HttpClient client, string zipUrl, string targetDir, string[] exeNamesToExtract)
-        {
-            string tempZip = Path.Combine(targetDir, $"temp_{Guid.NewGuid():N}.zip");
-            try
-            {
-                bool downloaded = await DownloadFileAsync(client, zipUrl, tempZip);
-                if (!downloaded) return false;
-                Console.WriteLine("    Распаковка файлов...");
-                using (ZipArchive archive = ZipFile.OpenRead(tempZip))
-                {
-                    foreach (string exeName in exeNamesToExtract)
-                    {
-                        foreach (ZipArchiveEntry entry in archive.Entries)
-                        {
-                            if (entry.Name.Equals(exeName, StringComparison.OrdinalIgnoreCase))
-                            {
-                                string destFile = Path.Combine(targetDir, exeName);
-                                string tempExe = destFile + ".new";
-                                entry.ExtractToFile(tempExe, overwrite: true);
-                                if (File.Exists(destFile)) File.Delete(destFile);
-                                File.Move(tempExe, destFile);
-                                Console.WriteLine($"    [Готово]: {exeName}");
-                                break;
-                            }
-                        }
-                    }
-                }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                PrintWarning($"Ошибка распаковки архива: {ex.Message}");
-                return false;
-            }
-            finally
-            {
-                if (File.Exists(tempZip))
-                {
-                    try { File.Delete(tempZip); } catch { }
-                }
-            }
-        }
-        static string ResolveAuthArgument(string baseDir)
-        {
-            string cookiesTxtPath = Path.Combine(baseDir, "cookies.txt");
-            string settingsPath = Path.Combine(baseDir, "settings.txt");
-            if (!File.Exists(settingsPath))
-            {
-                string defaultSettings =
-                "# Настройки авторизации для LocalShortsDownloader\r\n" +
-                "# 1. Если рядом с .exe положить файл cookies.txt, он будет использован автоматически.\r\n" +
-                "# 2. Иначе берется браузер из параметра browser ниже (например: firefox или firefox:default-release)\r\n" +
-                "# 3. Чтобы отключить авторизацию, укажите: browser=none\r\n" +
-                "browser=firefox\r\n";
-                File.WriteAllText(settingsPath, defaultSettings, Encoding.UTF8);
-            }
-            if (File.Exists(cookiesTxtPath) && new FileInfo(cookiesTxtPath).Length > 0)
-            {
-                Console.ForegroundColor = ConsoleColor.DarkCyan;
-                Console.WriteLine("[Авторизация]: Используется внешний файл cookies.txt");
-                Console.ResetColor();
-                return $"--cookies \"{cookiesTxtPath}\"";
-            }
-            string browserValue = "firefox";
-            foreach (string line in File.ReadAllLines(settingsPath, Encoding.UTF8))
-            {
-                string trimmed = line.Trim();
-                if (trimmed.StartsWith("#") || string.IsNullOrEmpty(trimmed)) continue;
-                if (trimmed.StartsWith("browser=", StringComparison.OrdinalIgnoreCase))
-                {
-                    browserValue = trimmed.Substring("browser=".Length).Trim();
-                    break;
-                }
-            }
-            if (string.IsNullOrEmpty(browserValue) || browserValue.Equals("none", StringComparison.OrdinalIgnoreCase))
-            {
-                Console.ForegroundColor = ConsoleColor.DarkCyan;
-                Console.WriteLine("[Авторизация]: Отключена (режим без cookies)");
-                Console.ResetColor();
-                return string.Empty;
-            }
             Console.ForegroundColor = ConsoleColor.DarkCyan;
-            Console.WriteLine($"[Авторизация]: Используются cookies из браузера ({browserValue})");
+            Console.WriteLine($"[Настройки]: Папка: {s.DownloadDirectory}");
+            Console.WriteLine($"[Настройки]: Авторизация: {s.AuthType} ({s.BrowserName}) | Формат: {s.FormatMode} | Имя: {s.FileNameMode}");
             Console.ResetColor();
-            return $"--cookies-from-browser {browserValue}";
         }
-        static void ProcessUrl(string rawInput, string ytdlpPath, string authArg, bool allowSelfRestart)
+        static void ProcessUrl(string rawInput, string baseDir, string ytdlpPath, ConsoleAppSettings settings)
         {
-            Match match = ShortsRegex.Match(rawInput);
-            if (match.Success)
+            Match match = YoutubeRegex.Match(rawInput);
+            if (!match.Success)
             {
-                string shortsUrl = match.Value;
-                string videoId = match.Groups[2].Value;
-                Console.ForegroundColor = ConsoleColor.Green;
-                Console.WriteLine($"[Ссылка валидна]: {shortsUrl} (ID: {videoId})");
-                Console.ResetColor();
-                DownloadWithFallbacks(shortsUrl, videoId, ytdlpPath, authArg, allowSelfRestart);
+                PrintError("Неверный формат ссылки. Нужна ссылка вида https://youtube.com..., https://youtube.com... или youtu.be/...");
+                return;
             }
-            else
+
+            string videoUrl = match.Value;
+            string videoId = match.Groups[1].Value;
+
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine($"[Ссылка валидна]: {videoUrl} (ID: {videoId})");
+            Console.ResetColor();
+
+            bool ok = DownloadWithFallbacks(videoUrl, videoId, baseDir, ytdlpPath, settings);
+
+            if (!ok && settings.AutoSessionReset)
             {
-                PrintError("Неверный формат ссылки. Нужна ссылка вида youtube.com...");
+                PrintWarning("Все выбранные стратегии не сработали. Выполняется автосброс сессии (1 раз)...");
+                PerformSoftSessionReset(ytdlpPath);
+                ok = DownloadWithFallbacks(videoUrl, videoId, baseDir, ytdlpPath, settings);
+            }
+
+            if (!ok)
+            {
+                PrintError("Не удалось скачать видео после всех попыток.");
             }
         }
-        static void DownloadWithFallbacks(string url, string videoId, string ytdlpPath, string authArg, bool allowSelfRestart)
+
+        static bool DownloadWithFallbacks(string url, string videoId, string baseDir, string ytdlpPath, ConsoleAppSettings settings)
         {
-            string downloadDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-            string outputTemplate = Path.Combine(downloadDir, "%(uploader)s_[%(id)s].%(ext)s");
-            string formatRule = "-f \"bv*[ext=mp4]+ba[ext=m4a]/bv*+ba\" --merge-output-format mp4";
-            string networkRule = "--no-continue --socket-timeout 30 --retries 8 --fragment-retries 8 --extractor-retries 5";
-            var strategies = new List<(string Name, string Args)>
+            string downloadDir = settings.DownloadDirectory;
+            if (!Directory.Exists(downloadDir))
             {
-                ("Стратегия 1: Автовыбор клиента yt-dlp + Cookies + IPv4",
-                $"{authArg} -4 {formatRule} {networkRule}"),
-                ("Стратегия 2: Клиент TV / TV Downgraded + Cookies + IPv4",
-                $"{authArg} -4 --extractor-args \"youtube:player_client=tv,tv_downgraded\" {formatRule} {networkRule}"),
-                ("Стратегия 3: Клиенты Android VR / iOS (без Cookies, обход SABR)",
-                $"--no-cache-dir -4 --extractor-args \"youtube:player_client=android_vr,ios\" {formatRule} {networkRule}"),
-                ("Стратегия 4: Полный сетевой сброс (без принудительного IPv4) + Cookies",
-                $"--no-cache-dir {authArg} {formatRule} {networkRule}")
-            };
+                try { Directory.CreateDirectory(downloadDir); } catch { }
+            }
+
+            string authArg = ResolveAuthArgument(baseDir, settings);
+            string outputTemplate = BuildOutputTemplate(downloadDir, settings);
+            string formatRule = BuildFormatRule(baseDir, settings) + " --windows-filenames";
+            string networkRule = "--no-playlist --no-continue --socket-timeout 30 --retries 8 --fragment-retries 8 --extractor-retries 5";
+
+            var strategies = new List<(string Name, string Args)>();
+            if (settings.UseStrategy1)
+                strategies.Add(("Стратегия 1: Автовыбор клиента yt-dlp + Cookies + IPv4", $"{authArg} -4 {formatRule} {networkRule}"));
+            if (settings.UseStrategy2)
+                strategies.Add(("Стратегия 2: Клиент TV / TV Downgraded + Cookies + IPv4", $"{authArg} -4 --extractor-args \"youtube:player_client=tv,tv_downgraded\" {formatRule} {networkRule}"));
+            if (settings.UseStrategy3)
+                strategies.Add(("Стратегия 3: Клиенты Android VR / Web Creator (без Cookies)", $"--no-cache-dir -4 --extractor-args \"youtube:player_client=android_vr,web_creator\" {formatRule} {networkRule}"));
+            if (settings.UseStrategy4)
+                strategies.Add(("Стратегия 4: Полный сетевой сброс (без IPv4) + Cookies", $"--no-cache-dir {authArg} {formatRule} {networkRule}"));
+            if (strategies.Count == 0)
+                strategies.Add(("Стратегия 1: Автовыбор клиента yt-dlp + Cookies + IPv4", $"{authArg} -4 {formatRule} {networkRule}"));
+
             for (int i = 0; i < strategies.Count; i++)
             {
                 var strategy = strategies[i];
@@ -351,70 +259,252 @@ namespace LocalShortsDownloader
                 Console.ForegroundColor = ConsoleColor.Cyan;
                 Console.WriteLine($"[Попытка {i + 1}/{strategies.Count}]: {strategy.Name}");
                 Console.ResetColor();
+
                 KillStaleProcesses();
                 CleanupBrokenFiles(downloadDir, videoId);
+
                 string fullArguments = $"{strategy.Args} -o \"{outputTemplate}\" \"{url}\"";
                 int exitCode = RunProcess(ytdlpPath, fullArguments);
+
                 if (exitCode == 0 && VerifyDownloadedFile(downloadDir, videoId))
                 {
                     Console.ForegroundColor = ConsoleColor.Green;
-                    Console.WriteLine($"[Успешно]: Видео со звуком сохранено в {downloadDir}");
+                    Console.WriteLine($"[Успешно]: Файл сохранён в {downloadDir}");
                     Console.ResetColor();
-                    return;
+                    return true;
                 }
+
                 PrintWarning($"Попытка {i + 1} не удалась.");
                 KillStaleProcesses();
                 CleanupBrokenFiles(downloadDir, videoId);
+
                 if (i < strategies.Count - 1)
                 {
-                    Console.WriteLine("Сброс сетевой сессии (пауза 4 сек) перед следующей попыткой...");
-                    Thread.Sleep(4000);
+                    Console.WriteLine("Пауза 3 сек перед следующей попыткой...");
+                    Thread.Sleep(3000);
                 }
             }
-            if (allowSelfRestart)
-            {
-                RestartApplication(url);
-                return;
-            }
-            PrintError("Все стратегии и полный перезапуск приложения не помогли. Видео действительно невозможно скачать.");
+
+            return false;
         }
-        static void RestartApplication(string url)
+
+        static string ResolveAuthArgument(string baseDir, ConsoleAppSettings settings)
         {
-            Console.WriteLine();
+            switch (settings.AuthType)
+            {
+                case AuthMode.CookiesFile:
+                    string cookiesPath = Path.Combine(baseDir, "cookies.txt");
+                    if (File.Exists(cookiesPath) && new FileInfo(cookiesPath).Length > 0)
+                        return $"--cookies \"{cookiesPath}\"";
+                    PrintWarning("Выбран режим CookiesFile, но файл cookies.txt не найден или пуст.");
+                    return string.Empty;
+
+                case AuthMode.Browser:
+                    string browser = string.IsNullOrWhiteSpace(settings.BrowserName) ? "firefox" : settings.BrowserName.Trim();
+                    return $"--cookies-from-browser {browser}";
+
+                default:
+                    return string.Empty;
+            }
+        }
+
+        static string BuildFormatRule(string baseDir, ConsoleAppSettings settings)
+        {
+            switch (settings.FormatMode)
+            {
+                case DownloadFormatMode.AudioOnlyMp3:
+                    return $"-f \"ba/b\" -x --audio-format mp3 --audio-quality 0 --ffmpeg-location \"{baseDir}\"";
+                case DownloadFormatMode.AudioOnlyM4a:
+                    return $"-f \"ba[ext=m4a]/ba\" --ffmpeg-location \"{baseDir}\"";
+                case DownloadFormatMode.VideoOnly:
+                    return $"-f \"bv*[ext=mp4]/bv*\" --remux-video mp4 --ffmpeg-location \"{baseDir}\"";
+                default:
+                    return $"-f \"bv*[ext=mp4]+ba[ext=m4a]/bv*+ba\" --merge-output-format mp4 --ffmpeg-location \"{baseDir}\"";
+            }
+        }
+
+        static string BuildOutputTemplate(string targetDir, ConsoleAppSettings settings)
+        {
+            string pattern;
+            switch (settings.FileNameMode)
+            {
+                case FileNameTemplateMode.VideoIdOnly:
+                    pattern = "%(id)s.%(ext)s";
+                    break;
+                case FileNameTemplateMode.DateTime:
+                    pattern = $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss}_[%(id)s].%(ext)s";
+                    break;
+                case FileNameTemplateMode.ChannelAndTitle:
+                    pattern = "%(uploader,channel|Unknown)s - %(title).80s [%(id)s].%(ext)s";
+                    break;
+                case FileNameTemplateMode.TitleOnly:
+                    pattern = "%(title).100s [%(id)s].%(ext)s";
+                    break;
+                default:
+                    pattern = "%(uploader,channel,title).60s_[%(id)s].%(ext)s";
+                    break;
+            }
+            return Path.Combine(targetDir, pattern);
+        }
+
+        static void PerformSoftSessionReset(string ytdlpPath)
+        {
             Console.ForegroundColor = ConsoleColor.Magenta;
-            Console.WriteLine("[Критическая мера]: Все стратегии в текущем процессе не сработали.");
-            Console.WriteLine("Выполняется полный перезапуск приложения через 3 секунды...");
+            Console.WriteLine("[Сброс сессии]: Очистка кэша yt-dlp и сетевых соединений...");
             Console.ResetColor();
+
             KillStaleProcesses();
+            if (File.Exists(ytdlpPath))
+                RunProcess(ytdlpPath, "--rm-cache-dir");
+
+            ServicePointManager.DnsRefreshTimeout = 0;
             Thread.Sleep(3000);
+        }
+
+        static async Task EnsureAndUpdateDependenciesAsync(string baseDir)
+        {
+            string ytdlpPath = Path.Combine(baseDir, "yt-dlp.exe");
+            string denoPath = Path.Combine(baseDir, "deno.exe");
+            string ffmpegPath = Path.Combine(baseDir, "ffmpeg.exe");
+            string ffprobePath = Path.Combine(baseDir, "ffprobe.exe");
+            string updateMarkerPath = Path.Combine(baseDir, "last_update.txt");
+
+            if (File.Exists(ytdlpPath) && File.Exists(denoPath) && File.Exists(ffmpegPath) && File.Exists(updateMarkerPath))
+            {
+                if (DateTime.TryParse(File.ReadAllText(updateMarkerPath).Trim(), out DateTime lastCheck) &&
+                    (DateTime.UtcNow - lastCheck).TotalHours < 24)
+                {
+                    return;
+                }
+            }
+
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine("[Проверка зависимостей]: Проверка и обновление компонентов...");
+            Console.ResetColor();
+
+            using (HttpClient client = new HttpClient())
+            {
+                client.DefaultRequestHeaders.UserAgent.ParseAdd("LocalShortsDownloader/2.0");
+                client.Timeout = TimeSpan.FromMinutes(10);
+
+                string ytdlpSigPath = Path.Combine(baseDir, "ytdlp.version");
+                string remoteYtSig = await GetRemoteFileSignatureAsync(client, YtDlpDownloadUrl);
+                string localYtSig = File.Exists(ytdlpSigPath) ? File.ReadAllText(ytdlpSigPath).Trim() : string.Empty;
+
+                if (!File.Exists(ytdlpPath) || (!string.IsNullOrEmpty(remoteYtSig) && remoteYtSig != localYtSig))
+                {
+                    Console.WriteLine("  [yt-dlp]: Загрузка актуальной версии с GitHub...");
+                    if (await DownloadFileAsync(client, YtDlpDownloadUrl, ytdlpPath) && !string.IsNullOrEmpty(remoteYtSig))
+                        File.WriteAllText(ytdlpSigPath, remoteYtSig);
+                }
+
+                if (!File.Exists(denoPath))
+                {
+                    Console.WriteLine("  [deno]: Скачивание и распаковка с GitHub...");
+                    await DownloadAndExtractZipAsync(client, DenoDownloadUrl, baseDir, new[] { "deno.exe" });
+                }
+                else
+                {
+                    RunProcess(denoPath, "upgrade");
+                }
+                string ffmpegSigPath = Path.Combine(baseDir, "ffmpeg.version");
+                string remoteFfSig = await GetRemoteFileSignatureAsync(client, FfmpegDownloadUrl);
+                string localFfSig = File.Exists(ffmpegSigPath) ? File.ReadAllText(ffmpegSigPath).Trim() : string.Empty;
+                if (!File.Exists(ffmpegPath) || !File.Exists(ffprobePath) || (!string.IsNullOrEmpty(remoteFfSig) && remoteFfSig != localFfSig))
+                {
+                    Console.WriteLine("  [ffmpeg/ffprobe]: Загрузка актуальной сборки (~100-190 МБ)...");
+                    if (
+                        await DownloadAndExtractZipAsync(client, FfmpegDownloadUrl, baseDir, new[] { "ffmpeg.exe", "ffprobe.exe" }) && !string.IsNullOrEmpty(remoteFfSig))
+                        File.WriteAllText(ffmpegSigPath, remoteFfSig);
+                }
+            }
+            File.WriteAllText(updateMarkerPath, DateTime.UtcNow.ToString("O"));
+            Console.WriteLine();
+        }
+        static async Task<string> GetRemoteFileSignatureAsync(HttpClient client, string url)
+        {
             try
             {
-                string exePath = Assembly.GetExecutingAssembly().Location;
-                ProcessStartInfo startInfo = new ProcessStartInfo
+                using (var req = new HttpRequestMessage(HttpMethod.Head, url))
+                using (var resp = await client.SendAsync(req))
                 {
-                    FileName = exePath,
-                    Arguments = $"--retry \"{url}\"",
-                    UseShellExecute = true
-                };
-                Process.Start(startInfo);
-                Environment.Exit(0);
+                    if (!resp.IsSuccessStatusCode) return string.Empty;
+                    string etag = resp.Headers.ETag != null ? resp.Headers.ETag.Tag : "";
+                    string mod = resp.Content.Headers.LastModified.HasValue ? resp.Content.Headers.LastModified.Value.ToUnixTimeSeconds().ToString() : "";
+                    long len = resp.Content.Headers.ContentLength ?? 0;
+                    return $"{etag}{mod}{len}";
+                }
+            }
+            catch { return string.Empty; }
+        }
+        static async Task<bool> DownloadFileAsync(HttpClient client, string url, string destPath)
+        {
+            string temp = destPath + ".tmp";
+            try
+            {
+                using (var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
+                {
+                    resp.EnsureSuccessStatusCode();
+                    using (var cs = await resp.Content.ReadAsStreamAsync())
+                    using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+                    {
+                        await cs.CopyToAsync(fs);
+                    }
+                }
+                if (File.Exists(destPath)) File.Delete(destPath);
+                File.Move(temp, destPath);
+                return true;
             }
             catch (Exception ex)
             {
-                PrintError($"Не удалось выполнить автоматический перезапуск: {ex.Message}");
+                if (File.Exists(temp)) File.Delete(temp);
+                PrintWarning($"Ошибка загрузки ({url}): {ex.Message}");
+                return false;
+            }
+        }
+        static async Task<bool> DownloadAndExtractZipAsync(HttpClient client, string zipUrl, string targetDir, string[] exeNames)
+        {
+            string tempZip = Path.Combine(targetDir, $"temp_{Guid.NewGuid():N}.zip");
+            try
+            {
+                if (!await DownloadFileAsync(client, zipUrl, tempZip)) return false;
+                using (ZipArchive archive = ZipFile.OpenRead(tempZip))
+                {
+                    foreach (string exe in exeNames)
+                    {
+                        var entry = archive.Entries.FirstOrDefault(e => e.Name.Equals(exe, StringComparison.OrdinalIgnoreCase));
+                        if (entry != null)
+                        {
+                            string dest = Path.Combine(targetDir, exe);
+                            string tempExe = dest + ".new";
+                            entry.ExtractToFile(tempExe, true);
+                            if (File.Exists(dest)) File.Delete(dest);
+                            File.Move(tempExe, dest);
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                PrintWarning($"Ошибка распаковки: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                if (File.Exists(tempZip)) try { File.Delete(tempZip); } catch { }
             }
         }
         static void KillStaleProcesses()
         {
-            string[] processNames = { "yt-dlp", "ffmpeg", "ffprobe", "deno" };
-            foreach (string name in processNames)
+            foreach (string name in new[] { "yt-dlp", "ffmpeg", "ffprobe", "deno" })
             {
                 try
                 {
-                    foreach (Process proc in Process.GetProcessesByName(name))
+                    foreach (Process p in Process.GetProcessesByName(name))
                     {
-                        proc.Kill();
-                        proc.WaitForExit(1000);
+                        p.Kill();
+                        p.WaitForExit(1000);
                     }
                 }
                 catch { }
@@ -425,35 +515,39 @@ namespace LocalShortsDownloader
             try
             {
                 if (!Directory.Exists(directory)) return;
-                string[] files = Directory.GetFiles(directory, $"*[{videoId}]*");
-                foreach (string file in files)
+                string marker = (char)91 + videoId + (char)93;
+                foreach (string file in Directory.GetFiles(directory, "*" + videoId + "*"))
                 {
+                    string name = Path.GetFileName(file);
+                    if (!name.Contains(marker) && !name.StartsWith(videoId + ".", StringComparison.OrdinalIgnoreCase)) continue;
+
                     string ext = Path.GetExtension(file).ToLowerInvariant();
-                    if (ext == ".part" || ext == ".ytdl" || ext == ".temp" || Regex.IsMatch(file, @"\.f\d+\.(mp4|webm|m4a)$", RegexOptions.IgnoreCase))
+                    if (ext == ".part" || ext == ".ytdl" || ext == ".temp" ||
+                        Regex.IsMatch(file, @"\.f\d+\.(mp4|webm|m4a)$", RegexOptions.IgnoreCase))
                     {
                         File.Delete(file);
-                        Console.WriteLine($"  [Очистка]: Удален поврежденный/временный файл {Path.GetFileName(file)}");
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                PrintWarning($"Не удалось очистить временные файлы: {ex.Message}");
-            }
+            catch { }
         }
+
         static bool VerifyDownloadedFile(string directory, string videoId)
         {
             try
             {
-                string[] files = Directory.GetFiles(directory, $"*[{videoId}]*");
-                foreach (string file in files)
+                if (!Directory.Exists(directory)) return false;
+                string marker = (char)91 + videoId + (char)93;
+                foreach (string file in Directory.GetFiles(directory, "*" + videoId + "*"))
                 {
+                    string name = Path.GetFileName(file);
+                    if (!name.Contains(marker) && !name.StartsWith(videoId + ".", StringComparison.OrdinalIgnoreCase)) continue;
+
                     string ext = Path.GetExtension(file).ToLowerInvariant();
-                    if (ext == ".mp4" || ext == ".mkv" || ext == ".webm")
+                    if (ext == ".mp4" || ext == ".mkv" || ext == ".webm" || ext == ".m4a" || ext == ".mp3")
                     {
                         FileInfo info = new FileInfo(file);
-                        if (info.Exists && info.Length > 50 * 1024)
-                            return true;
+                        if (info.Exists && info.Length > 20 * 1024) return true;
                     }
                 }
             }
@@ -477,24 +571,22 @@ namespace LocalShortsDownloader
             startInfo.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
             using (Process process = new Process { StartInfo = startInfo })
             {
-                process.OutputDataReceived += (sender, e) =>
+                process.OutputDataReceived += (s, e) =>
                 {
                     if (!string.IsNullOrWhiteSpace(e.Data))
                     {
-                        lock (ConsoleLock)
-                        {
-                            Console.WriteLine($"  {e.Data}");
-                        }
+                        lock (ConsoleLock) Console.WriteLine($"  {e.Data}");
                     }
                 };
-                process.ErrorDataReceived += (sender, e) =>
+                process.ErrorDataReceived += (s, e) =>
                 {
                     if (!string.IsNullOrWhiteSpace(e.Data))
                     {
+                        string clean = Regex.Replace(e.Data, @"\x1B[[0-9;]*[mK]", string.Empty);
                         lock (ConsoleLock)
                         {
                             Console.ForegroundColor = ConsoleColor.DarkYellow;
-                            Console.WriteLine($"  [Log]: {e.Data}");
+                            Console.WriteLine($"  [Log]: {clean}");
                             Console.ResetColor();
                         }
                     }
@@ -506,21 +598,21 @@ namespace LocalShortsDownloader
                 return process.ExitCode;
             }
         }
-        static void PrintError(string message)
-        {
-            lock (ConsoleLock)
-            {
-                Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine($"[Ошибка]: {message}");
-                Console.ResetColor();
-            }
-        }
-        static void PrintWarning(string message)
+        static void PrintWarning(string msg)
         {
             lock (ConsoleLock)
             {
                 Console.ForegroundColor = ConsoleColor.Yellow;
-                Console.WriteLine($"[Предупреждение]: {message}");
+                Console.WriteLine($"[Предупреждение]: {msg}");
+                Console.ResetColor();
+            }
+        }
+        static void PrintError(string msg)
+        {
+            lock (ConsoleLock)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine($"[Ошибка]: {msg}");
                 Console.ResetColor();
             }
         }
